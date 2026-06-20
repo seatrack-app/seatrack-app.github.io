@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TrackApp — трек лодки</title>
+  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <style>
+    html, body { margin: 0; height: 100%; font-family: sans-serif; }
+    #map { position: absolute; inset: 0; }
+    #panel {
+      position: absolute; top: 10px; left: 10px; z-index: 1;
+      background: rgba(255,255,255,.9); padding: 10px 14px; border-radius: 8px;
+      max-width: 70%; box-shadow: 0 1px 4px rgba(0,0,0,.3); font-size: 14px;
+    }
+    #panel h1 { font-size: 16px; margin: 0 0 4px; }
+    #tracks { margin: 6px 0 0; padding-left: 18px; }
+    .err { color: #c00; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <div id="panel"><h1>TrackApp</h1><div id="status">Загрузка…</div><ul id="tracks"></ul></div>
+
+  <script>
+    // ===== FILL THESE with your Supabase project values (anon key is public) =====
+    const SUPABASE_URL = "https://azxtggtvojkojkggdwty.supabase.co";
+    const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImF6eHRnZ3R2b2prb2prZ2dkd3R5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODE4OTI4MTEsImV4cCI6MjA5NzQ2ODgxMX0.XvR13Pp7EQ3bckpBlD1zJ-wUtnXxZJoLQ4_BJ8afg-s";
+    // ============================================================================
+
+    const REFRESH_MS = 30000;
+    const COLORS = ["#1E88E5", "#E53935", "#43A047", "#FB8C00", "#8E24AA", "#00ACC1"];
+
+    // Slug from the path ("/yamaha") — served via 404.html — or the hash ("#yamaha").
+    const slug = decodeURIComponent(
+      location.pathname.replace(/^\/+|\/+$/g, "") || location.hash.replace(/^#/, "")
+    ).trim();
+    const statusEl = document.getElementById("status");
+    const tracksEl = document.getElementById("tracks");
+
+    const map = new maplibregl.Map({
+      container: "map",
+      style: {
+        version: 8,
+        sources: { osm: { type: "raster", tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"], tileSize: 256, attribution: "© OpenStreetMap" } },
+        layers: [{ id: "osm", type: "raster", source: "osm" }]
+      },
+      center: [0, 20], zoom: 1
+    });
+
+    let fitted = false;
+
+    async function fetchBoat() {
+      if (!slug) { statusEl.innerHTML = '<span class="err">Откройте ссылку вида …/имя-лодки</span>'; return; }
+      try {
+        const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/get_public_boat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "apikey": SUPABASE_ANON_KEY, "Authorization": `Bearer ${SUPABASE_ANON_KEY}` },
+          body: JSON.stringify({ p_slug: slug })
+        });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        if (!data || !data.boat) { statusEl.innerHTML = '<span class="err">Лодка не найдена.</span>'; return; }
+        render(data);
+      } catch (e) {
+        statusEl.innerHTML = '<span class="err">Ошибка загрузки: ' + e.message + '</span>';
+      }
+    }
+
+    function render(data) {
+      document.querySelector("#panel h1").textContent = data.boat.name || "Лодка";
+      const tracks = (data.tracks || []).filter(t => (t.points || []).length >= 2);
+      statusEl.textContent = tracks.length ? `Треков: ${tracks.length}` : "Пока нет точек.";
+      tracksEl.innerHTML = tracks.map(t => {
+        const km = (t.distance_m || 0) / 1000;
+        const live = t.status === "ACTIVE" ? " · ● идёт" : "";
+        return `<li>${t.name || new Date(t.start_at).toLocaleString()} — ${km.toFixed(2)} км${live}</li>`;
+      }).join("");
+
+      const features = tracks.map((t, i) => ({
+        type: "Feature",
+        properties: { color: COLORS[i % COLORS.length] },
+        geometry: { type: "LineString", coordinates: t.points }
+      }));
+      const fc = { type: "FeatureCollection", features };
+
+      if (map.getSource("tracks")) {
+        map.getSource("tracks").setData(fc);
+      } else {
+        map.addSource("tracks", { type: "geojson", data: fc });
+        map.addLayer({ id: "tracks-line", type: "line", source: "tracks",
+          paint: { "line-color": ["get", "color"], "line-width": 4 },
+          layout: { "line-cap": "round", "line-join": "round" } });
+      }
+
+      if (!fitted) {
+        const all = tracks.flatMap(t => t.points);
+        if (all.length >= 2) {
+          const b = all.reduce((acc, c) => acc.extend(c), new maplibregl.LngLatBounds(all[0], all[0]));
+          map.fitBounds(b, { padding: 60, maxZoom: 15 });
+          fitted = true;
+        }
+      }
+    }
+
+    map.on("load", () => { fetchBoat(); setInterval(fetchBoat, REFRESH_MS); });
+  </script>
+</body>
+</html>
