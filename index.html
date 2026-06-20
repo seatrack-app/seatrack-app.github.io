@@ -11,33 +11,40 @@
     #map { position: absolute; inset: 0; }
     #panel {
       position: absolute; top: 10px; left: 10px; z-index: 1;
-      background: rgba(255,255,255,.9); padding: 10px 14px; border-radius: 8px;
-      max-width: 70%; box-shadow: 0 1px 4px rgba(0,0,0,.3); font-size: 14px;
+      background: rgba(255,255,255,.92); padding: 10px 14px; border-radius: 8px;
+      max-width: 78%; max-height: 80%; overflow:auto; box-shadow: 0 1px 4px rgba(0,0,0,.3); font-size: 14px;
     }
     #panel h1 { font-size: 16px; margin: 0 0 4px; }
-    #tracks { margin: 6px 0 0; padding-left: 18px; }
-    .err { color: #c00; }
+    #status { color:#555; font-size:12px; }
+    #toggleAll { font-size:12px; color:#1E88E5; cursor:pointer; user-select:none; }
+    .trk { display:flex; align-items:center; gap:6px; margin-top:6px; }
+    .trk label { cursor:pointer; }
+    .dot { width:10px; height:10px; border-radius:50%; display:inline-block; flex:0 0 auto; }
+    .live { color:#E53935; font-weight:600; }
+    .err { color:#c00; }
   </style>
 </head>
 <body>
   <div id="map"></div>
-  <div id="panel"><h1>TrackApp</h1><div id="status">Загрузка…</div><ul id="tracks"></ul></div>
+  <div id="panel">
+    <h1>TrackApp</h1>
+    <div id="status">Загрузка…</div>
+    <div id="toggleAll"></div>
+    <div id="tracks"></div>
+  </div>
 
   <script>
-    // ===== FILL THESE with your Supabase project values (anon key is public) =====
     const SUPABASE_URL = "https://azxtggtvojkojkggdwty.supabase.co";
     const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImF6eHRnZ3R2b2prb2prZ2dkd3R5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODE4OTI4MTEsImV4cCI6MjA5NzQ2ODgxMX0.XvR13Pp7EQ3bckpBlD1zJ-wUtnXxZJoLQ4_BJ8afg-s";
-    // ============================================================================
 
-    const REFRESH_MS = 30000;
     const COLORS = ["#1E88E5", "#E53935", "#43A047", "#FB8C00", "#8E24AA", "#00ACC1"];
-
-    // Slug from the path ("/yamaha") — served via 404.html — or the hash ("#yamaha").
     const slug = decodeURIComponent(
       location.pathname.replace(/^\/+|\/+$/g, "") || location.hash.replace(/^#/, "")
     ).trim();
+
     const statusEl = document.getElementById("status");
     const tracksEl = document.getElementById("tracks");
+    const toggleAllEl = document.getElementById("toggleAll");
 
     const map = new maplibregl.Map({
       container: "map",
@@ -49,7 +56,15 @@
       center: [0, 20], zoom: 1
     });
 
-    let fitted = false;
+    let mapReady = false;
+    let tracks = [];          // from RPC, with a stable colour assigned
+    let visible = null;       // Set<id>; null until first load
+    let known = new Set();    // ids seen so far (to auto-show new active tracks)
+    let needFit = false;
+
+    function colorFor(i) { return COLORS[i % COLORS.length]; }
+    function isShown(t) { return t.status === "ACTIVE" || t.shown_on_map !== false; }
+    function hasActiveVisible() { return tracks.some(t => t.status === "ACTIVE" && visible && visible.has(t.id)); }
 
     async function fetchBoat() {
       if (!slug) { statusEl.innerHTML = '<span class="err">Откройте ссылку вида …/имя-лодки</span>'; return; }
@@ -62,49 +77,102 @@
         if (!res.ok) throw new Error("HTTP " + res.status);
         const data = await res.json();
         if (!data || !data.boat) { statusEl.innerHTML = '<span class="err">Лодка не найдена.</span>'; return; }
-        render(data);
+        document.querySelector("#panel h1").textContent = data.boat.name || "Лодка";
+        tracks = (data.tracks || []).map((t, i) => ({ ...t, color: colorFor(i) }));
+
+        if (visible === null) {
+          visible = new Set(tracks.filter(isShown).map(t => t.id));
+          if (visible.size === 0) tracks.forEach(t => visible.add(t.id));
+          needFit = true;
+        } else {
+          // Auto-reveal newly appeared active/shown tracks (e.g. a just-started one).
+          tracks.forEach(t => { if (!known.has(t.id) && isShown(t)) { visible.add(t.id); needFit = true; } });
+        }
+        known = new Set(tracks.map(t => t.id));
+        renderList();
+        renderMap();
       } catch (e) {
         statusEl.innerHTML = '<span class="err">Ошибка загрузки: ' + e.message + '</span>';
       }
     }
 
-    function render(data) {
-      document.querySelector("#panel h1").textContent = data.boat.name || "Лодка";
-      const tracks = (data.tracks || []).filter(t => (t.points || []).length >= 2);
-      statusEl.textContent = tracks.length ? `Треков: ${tracks.length}` : "Пока нет точек.";
-      tracksEl.innerHTML = tracks.map(t => {
-        const km = (t.distance_m || 0) / 1000;
-        const live = t.status === "ACTIVE" ? " · ● идёт" : "";
-        return `<li>${t.name || new Date(t.start_at).toLocaleString()} — ${km.toFixed(2)} км${live}</li>`;
-      }).join("");
+    function renderList() {
+      const drawable = tracks.filter(t => (t.points || []).length >= 2);
+      statusEl.textContent = drawable.length ? `Треков: ${drawable.length}` : "Пока нет точек.";
+      toggleAllEl.textContent = (visible && drawable.every(t => visible.has(t.id))) ? "Скрыть все" : "Показать все";
+      toggleAllEl.onclick = () => {
+        const allOn = drawable.every(t => visible.has(t.id));
+        visible = new Set(allOn ? [] : drawable.map(t => t.id));
+        needFit = true; renderList(); renderMap();
+      };
+      tracksEl.innerHTML = "";
+      tracks.forEach(t => {
+        const km = ((t.distance_m || 0) / 1000).toFixed(2);
+        const live = t.status === "ACTIVE" ? ' <span class="live">● идёт</span>' : "";
+        const label = (t.name || new Date(t.start_at).toLocaleString()) + ` — ${km} км` + live;
+        const row = document.createElement("div");
+        row.className = "trk";
+        const disabled = (t.points || []).length < 2;
+        row.innerHTML =
+          `<input type="checkbox" ${visible.has(t.id) ? "checked" : ""} ${disabled ? "disabled" : ""}>` +
+          `<span class="dot" style="background:${t.color}"></span>` +
+          `<label>${label}</label>`;
+        row.querySelector("input").onchange = (e) => {
+          if (e.target.checked) visible.add(t.id); else visible.delete(t.id);
+          needFit = true; renderList(); renderMap();
+        };
+        tracksEl.appendChild(row);
+      });
+    }
 
-      const features = tracks.map((t, i) => ({
-        type: "Feature",
-        properties: { color: COLORS[i % COLORS.length] },
-        geometry: { type: "LineString", coordinates: t.points }
+    function renderMap() {
+      if (!mapReady) return;
+      const shown = tracks.filter(t => visible.has(t.id) && (t.points || []).length >= 2);
+      const lines = {
+        type: "FeatureCollection",
+        features: shown.map(t => ({
+          type: "Feature",
+          properties: { color: t.color, active: t.status === "ACTIVE" },
+          geometry: { type: "LineString", coordinates: t.points }
+        }))
+      };
+      // Current-position dots for visible active tracks.
+      const dots = {
+        type: "FeatureCollection",
+        features: shown.filter(t => t.status === "ACTIVE").map(t => ({
+          type: "Feature", properties: { color: t.color },
+          geometry: { type: "Point", coordinates: t.points[t.points.length - 1] }
+        }))
+      };
+
+      setSource("tracks", lines, () => map.addLayer({
+        id: "tracks-line", type: "line", source: "tracks",
+        paint: { "line-color": ["get", "color"], "line-width": ["case", ["get", "active"], 6, 3] },
+        layout: { "line-cap": "round", "line-join": "round" }
       }));
-      const fc = { type: "FeatureCollection", features };
+      setSource("pos", dots, () => map.addLayer({
+        id: "pos-dot", type: "circle", source: "pos",
+        paint: { "circle-radius": 6, "circle-color": ["get", "color"], "circle-stroke-width": 2, "circle-stroke-color": "#fff" }
+      }));
 
-      if (map.getSource("tracks")) {
-        map.getSource("tracks").setData(fc);
-      } else {
-        map.addSource("tracks", { type: "geojson", data: fc });
-        map.addLayer({ id: "tracks-line", type: "line", source: "tracks",
-          paint: { "line-color": ["get", "color"], "line-width": 4 },
-          layout: { "line-cap": "round", "line-join": "round" } });
-      }
-
-      if (!fitted) {
-        const all = tracks.flatMap(t => t.points);
+      if (needFit) {
+        const all = shown.flatMap(t => t.points);
         if (all.length >= 2) {
           const b = all.reduce((acc, c) => acc.extend(c), new maplibregl.LngLatBounds(all[0], all[0]));
-          map.fitBounds(b, { padding: 60, maxZoom: 15 });
-          fitted = true;
+          map.fitBounds(b, { padding: 60, maxZoom: 16 });
         }
+        needFit = false;
       }
     }
 
-    map.on("load", () => { fetchBoat(); setInterval(fetchBoat, REFRESH_MS); });
+    function setSource(id, data, addLayer) {
+      const src = map.getSource(id);
+      if (src) src.setData(data); else { map.addSource(id, { type: "geojson", data }); addLayer(); }
+    }
+
+    function schedule() { setTimeout(run, hasActiveVisible() ? 15000 : 30000); }
+    async function run() { await fetchBoat(); schedule(); }
+    map.on("load", () => { mapReady = true; run(); });
   </script>
 </body>
 </html>
